@@ -6,6 +6,7 @@
 #include <utility/Module.hpp>
 
 #include "Application.hpp"
+#include "GameIdentity.hpp"
 #include "RETypeDB.hpp"
 #include "RETypes.hpp"
 #include "SceneManager.hpp"
@@ -1155,7 +1156,48 @@ sdk::renderer::layer::Output* get_output_layer() {
     return sdk::call_native_func<sdk::renderer::layer::Output*>(nullptr, renderer_t, "getOutputLayer", sdk::get_thread_context(), nullptr);
 }
 
+std::optional<Vector2f> world_to_screen_matrix(const Vector3f& world_pos) {
+    auto camera = sdk::get_primary_camera();
+
+    if (camera == nullptr) {
+        return std::nullopt;
+    }
+
+    auto main_view = sdk::get_main_view();
+
+    if (main_view == nullptr) {
+        return std::nullopt;
+    }
+
+    Matrix4x4f proj{}, view{};
+    float screen_size[2]{};
+    auto context = sdk::get_thread_context();
+
+    sdk::call_object_func<void*>(camera, "get_ProjectionMatrix", &proj, context, camera);
+    sdk::call_object_func<void*>(camera, "get_ViewMatrix", &view, context, camera);
+    sdk::call_object_func<void*>(main_view, "get_WindowSize", &screen_size, context, main_view);
+
+    const Vector4f pos = Vector4f{world_pos, 1.0f};
+    const auto clip_pos = proj * view * pos;
+
+    if (clip_pos.w <= 0.0f || screen_size[0] <= 0.0f || screen_size[1] <= 0.0f) {
+        return std::nullopt;
+    }
+
+    const auto inverse_w = 1.0f / clip_pos.w;
+    const auto normalized_x = clip_pos.x * inverse_w;
+    const auto normalized_y = clip_pos.y * inverse_w;
+
+    return Vector2f{
+        (normalized_x * 0.5f + 0.5f) * screen_size[0],
+        (0.5f - normalized_y * 0.5f) * screen_size[1]};
+}
+
 std::optional<Vector2f> world_to_screen(const Vector3f& world_pos) {
+    if (sdk::GameIdentity::get().is_re9()) {
+        return world_to_screen_matrix(world_pos);
+    }
+
     auto camera = sdk::get_primary_camera();
 
     if (camera == nullptr) {
@@ -1539,10 +1581,6 @@ ID3D12Resource* TargetState::get_native_resource_d3d12() const {
 }
 
 DirectXResource<ID3D12Resource>* Texture::get_d3d12_resource_container() {
-    // DMC5 (TDB <71) uses hardcoded offset; newer games bruteforce-scan.
-    if (sdk::GameIdentity::get().tdb_ver() < 71) {
-        return *(DirectXResource<ID3D12Resource>**)((uintptr_t)this + get_s_d3d12_resource_offset());
-    }
     // fall through to bruteforce for TDB >= 71
     static std::optional<size_t> offset = std::nullopt;
 
@@ -1550,7 +1588,7 @@ DirectXResource<ID3D12Resource>* Texture::get_d3d12_resource_container() {
         return *(DirectXResource<ID3D12Resource>**)((uintptr_t)this + *offset);
     }
 
-    static constexpr size_t GET_TYPEINFO_FN_INDEX = 3;
+    size_t GET_TYPEINFO_FN_INDEX = sdk::GameIdentity::get().tdb_ver() <= 67 ? 2 : 3;
 
     spdlog::info("Searching for Texture D3D12Resource offset (via.render.RenderResource bruteforce)");
 
@@ -1926,12 +1964,15 @@ sdk::renderer::SceneInfo* layer::Scene::get_z_prepass_scene_info() {
 }
 
 std::optional<size_t> layer::PrepareOutput::get_output_state_offset() {
-    static constexpr size_t GET_TYPEINFO_FN_INDEX = 3;
     static std::optional<size_t> s_output_state_offset = std::nullopt;
 
     if (s_output_state_offset) {
         return *s_output_state_offset;
     }
+
+    // <= DMC5 it's 2.
+    size_t GET_TYPEINFO_FN_INDEX = sdk::GameIdentity::get().tdb_ver() <= 67 ? 2 : 3;
+
     for (size_t offset = 0x10; offset < 0x500; offset += sizeof(void*)) try {
         // Grab vtable.
         const auto ptr = *(uintptr_t*)((uintptr_t)this + offset);

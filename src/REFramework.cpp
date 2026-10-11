@@ -256,8 +256,29 @@ try {
 
 REFramework::REFramework(HMODULE reframework_module)
     : m_game_module{GetModuleHandle(0)}
-    , m_logger{spdlog::basic_logger_mt("REFramework", (get_persistent_dir("re2_framework_log.txt")).string(), true)}
     {
+
+    // Preserve the previous session's log instead of overwriting it, so it can still be
+    // inspected after a crash or a restart (re2_framework_log.txt -> re2_framework_log.prev.txt).
+    const auto log_path = get_persistent_dir("re2_framework_log.txt");
+    bool log_rotated = false;
+    std::string log_prev_path;
+
+    {
+        std::error_code ec;
+
+        if (std::filesystem::exists(log_path, ec)) {
+            auto prev = log_path.parent_path() / (log_path.stem().string() + ".prev" + log_path.extension().string());
+
+            std::filesystem::remove(prev, ec);
+            std::filesystem::rename(log_path, prev, ec);
+
+            log_rotated = !ec;
+            log_prev_path = prev.string();
+        }
+    }
+
+    m_logger = spdlog::basic_logger_mt("REFramework", log_path.string(), true);
 
     s_reframework_module = reframework_module;
     m_dist_sink = std::make_shared<spdlog::sinks::dist_sink_mt>();
@@ -269,6 +290,10 @@ REFramework::REFramework(HMODULE reframework_module)
 
     spdlog::set_default_logger(m_logger);
     spdlog::flush_on(spdlog::level::info);
+
+    if (log_rotated) {
+        spdlog::info("Previous log preserved as {}", log_prev_path);
+    }
 
     if (s_fallback_appdata) {
         spdlog::warn("Failed to write to current directory, falling back to appdata folder");
@@ -1112,6 +1137,13 @@ void REFramework::on_frame_d3d12() {
     cmd_ctx->wait(INFINITE);
     {
         std::scoped_lock _{ cmd_ctx->mtx };
+
+        if (!cmd_ctx->is_open) {
+            spdlog::error("[D3D12] Command list for {} is not recording; skipping frame",
+                utility::narrow(cmd_ctx->internal_name));
+            return;
+        }
+
         cmd_ctx->has_commands = true;
 
         // Draw to our render target.
@@ -2630,8 +2662,8 @@ bool REFramework::init_d3d12() {
     for (auto i = 0; i < 9; ++i) {
         auto& ctx = m_d3d12.cmd_ctxs.emplace_back(std::make_unique<d3d12::CommandContext>());
 
-        if (!ctx->setup(L"Framework::m_d3d12.cmd_ctx")) {
-            spdlog::error("[D3D12] Failed to create command context.");
+        if (!ctx->setup((L"Framework::m_d3d12.cmd_ctxs[" + std::to_wstring(i) + L"]").c_str())) {
+            spdlog::error("[D3D12] Failed to create command context {}.", i);
             return false;
         }
     }
